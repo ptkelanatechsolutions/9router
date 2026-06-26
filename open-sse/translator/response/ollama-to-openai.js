@@ -130,5 +130,6 @@ export function ollamaBodyToOpenAI(body) {
   };
 }
 
-// Register translator
+// Register translators — chunk + body
 register(FORMATS.OLLAMA, FORMATS.OPENAI, null, ollamaToOpenAIResponse);
+register(FORMATS.OLLAMA, FORMATS.OPENAI, null, ollamaBodyToOpenAI, { isBody: true });

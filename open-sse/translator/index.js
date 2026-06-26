@@ -14,17 +14,31 @@ import { PROVIDERS } from "../providers/index.js";
 // var (not let): hoisted as undefined so register() can run during circular import (no TDZ).
 var requestRegistry;
 var responseRegistry;
+var responseBodyRegistry;
 
-// Register translator
-export function register(from, to, requestFn, responseFn) {
+// Register translator.
+// Signature variants:
+//   register(from, to, requestFn, responseFn)                  — chunk-level
+//   register(from, to, requestFn, responseFn, { isBody: true }) — body-level
+// The same key is reused but stored in different registries so chunk and body
+// translators can coexist for the same pair.
+export function register(from, to, requestFn, responseFn, options = {}) {
   requestRegistry ??= new Map();
   responseRegistry ??= new Map();
+  responseBodyRegistry ??= new Map();
+
   const key = `${from}:${to}`;
+
   if (requestFn) {
     requestRegistry.set(key, requestFn);
   }
+
   if (responseFn) {
-    responseRegistry.set(key, responseFn);
+    if (options.isBody) {
+      responseBodyRegistry.set(key, responseFn);
+    } else {
+      responseRegistry.set(key, responseFn);
+    }
   }
 }
 
@@ -257,6 +271,66 @@ export function initTranslators() {
   ensureInitialized();
 }
 
+// Initialize state for non-streaming body translation. Most body translators
+// don't need state (they handle whole objects in one shot), but some (like
+// Kiro's CLIProxyAPI streaming aggregator) need to accumulate chunks first.
+export function initBodyState(_sourceFormat) {
+  return {};
+}
+
+// Translate non-streaming response body: backend → openai → client source.
+//
+// Mirrors translateResponse() dispatch logic but operates on whole response
+// bodies (Response.json() result) rather than individual SSE chunks.
+//
+// Pivot pattern:
+//   1. Direct route: if a body translator is registered for this exact
+//      target:source pair, use it.
+//   2. Pivot through OpenAI: if no direct route, do target → openai → source.
+//      This reuses the chunk-level pivot idea but at body level.
+//
+// @param {string} targetFormat - Backend format
+// @param {string} sourceFormat - Client format
+// @param {object} body - Backend response body
+// @returns {object} Body in client source format
+export function translateBodyResponse(targetFormat, sourceFormat, body) {
+  ensureInitialized();
+
+  // Same format → pass through unchanged
+  if (sourceFormat === targetFormat) return body;
+
+  // Direct route
+  const directFn = responseBodyRegistry.get(`${targetFormat}:${sourceFormat}`);
+  if (directFn) {
+    const result = directFn(body, {});
+    return result == null ? body : result;
+  }
+
+  // Pivot through OpenAI: target → openai → source
+  // Step 1: backend target → OpenAI Chat shape (if target is not already OpenAI)
+  let intermediate = body;
+  if (targetFormat !== FORMATS.OPENAI) {
+    const toOpenAI = responseBodyRegistry.get(`${targetFormat}:${FORMATS.OPENAI}`);
+    if (toOpenAI) {
+      intermediate = toOpenAI(body, {});
+      if (intermediate == null) return body;
+    }
+    // If no body translator exists for target → OpenAI, pass through (legacy behavior)
+  }
+
+  // Step 2: OpenAI → client source (if source is not OpenAI)
+  if (sourceFormat !== FORMATS.OPENAI) {
+    const fromOpenAI = responseBodyRegistry.get(`${FORMATS.OPENAI}:${sourceFormat}`);
+    if (fromOpenAI) {
+      const result = fromOpenAI(intermediate, {});
+      return result == null ? intermediate : result;
+    }
+  }
+
+  // No translation path available → return as-is
+  return intermediate;
+}
+
 // Static side-effect imports: each module calls register() at load (works in ESM + bundler).
 import "./request/claude-to-openai.js";
 import "./request/openai-to-claude.js";
@@ -280,3 +354,7 @@ import "./response/cursor-to-openai.js";
 import "./response/ollama-to-openai.js";
 import "./response/commandcode-to-openai.js";
 import "./response/kiro-to-claude.js";
+
+// Body-level response translators (non-streaming whole-body conversion).
+// Side-effect import triggers register() calls for each translator.
+import "./response/body/index.js";
